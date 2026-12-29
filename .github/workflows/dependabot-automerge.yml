@@ -1,0 +1,110 @@
+name: Dependabot auto-merge
+
+# Dependabot の PR のうち patch / minor 更新だけを、CI が通ったことを確かめてからマージする。
+# web-front の dependabot-automerge.yml と同じ仕組み。
+#
+# `gh pr merge --auto` はブランチ保護の必須チェックがないと CI を待たずにマージしうるので使わない。
+# 代わりにこのワークフローの中で、同じ head SHA に対する CI のチェック（lint-test・build）が
+# すべて success になるのを待ち、そうなったときだけマージする。
+# 失敗・取り消し・スキップなど success 以外の結果や、時間切れのときはマージしない。
+#
+# - メジャー更新（グループ PR の中に 1 つでも含まれる場合を含む）は対象外で、手動でマージする。
+# - pull_request_target は使わず、PR のコードも checkout しない（API を呼ぶだけ）。
+# - GITHUB_TOKEN でのマージは push イベントのワークフローを起こさない。main への push で動く処理は、
+#   次に人が push したときにまとめて動く。
+# - CI のジョブ名を変えたら、下の checks も合わせて直す（直さないと待ち続けて時間切れになり、マージされない）。
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+
+permissions: {}
+
+# 同じ PR に新しいコミットが来たら、古いほうの待ちは取り消す
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  fetch-metadata:
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      update-type: ${{ steps.metadata.outputs.update-type }}
+    steps:
+      # update-type には、グループ PR ならその中でいちばん大きい semver の変更が入る。
+      # Dependabot 以外のコミットが積まれている PR では失敗し、マージには進まない。
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+  merge-after-ci:
+    needs: fetch-metadata
+    if: >-
+      needs.fetch-metadata.outputs.update-type == 'version-update:semver-patch' ||
+      needs.fetch-metadata.outputs.update-type == 'version-update:semver-minor'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # Dependabot が起こしたワークフローの GITHUB_TOKEN は既定で読み取り専用なので、ここで明示的に与える
+    permissions:
+      checks: read
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Wait for CI checks to succeed
+        run: |
+          # 待つチェックの名前（CI のジョブ名）。GitHub Actions が作ったチェックだけを見る
+          checks=('lint-test' 'build')
+          deadline=$(( $(date +%s) + 30 * 60 ))
+
+          while :; do
+            pending=0
+            for name in "${checks[@]}"; do
+              # 同じ名前のチェックが再実行などで複数あれば、いちばん新しいものを使う
+              state=$(gh api -X GET "repos/$REPO/commits/$HEAD_SHA/check-runs" \
+                -f check_name="$name" -f filter=latest \
+                --jq '[.check_runs[] | select(.app.slug == "github-actions")]
+                      | sort_by(.id) | last
+                      | if . == null then "missing"
+                        elif .status != "completed" then "pending"
+                        else .conclusion end')
+              echo "$name: $state"
+              case "$state" in
+                success) ;;
+                missing|pending) pending=1 ;;
+                *)
+                  echo "::notice::$name の結果が $state だったので、マージしない"
+                  exit 1
+                  ;;
+              esac
+            done
+
+            if [ "$pending" -eq 0 ]; then
+              echo "CI のチェックが $HEAD_SHA ですべて成功した"
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::30 分待っても CI が終わらなかったので、マージしない"
+              exit 1
+            fi
+            sleep 30
+          done
+
+      # --match-head-commit で、CI を通った SHA と PR の head が一致するときだけマージする
+      # （待っている間に別のコミットが push されていたら、マージは失敗する）
+      - name: Merge the pull request
+        run: gh pr merge "$PR_URL" --merge --match-head-commit "$HEAD_SHA"
