@@ -24,6 +24,13 @@ updates:
       timezone: Asia/Tokyo
     commit-message:
       prefix: "build(docker)"
+    groups:
+      # uv と python の minor/patch はまとめて 1 PR にする。major は個別 PR で確認する
+      docker-minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
     ignore:
       # Python の版（3.12 → 3.13 など）は pyproject.toml の requires-python と合わせて手で上げる
       - dependency-name: "python"
