@@ -65,6 +65,24 @@ jobs:
       PR_URL: ${{ github.event.pull_request.html_url }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
+      # fetch-metadata は、Dependabot 以外の commit が積まれた PR でも失敗しないことがある
+      # （2026-12-30 に repocode #29 で、人の commit が入った PR が自動マージされた）。
+      # そこで PR の commit がすべて Dependabot のもので署名が検証済みであり、最後の commit が
+      # このイベントの head SHA であることを、ここで確かめる。1 つでも外れたらマージしない。
+      - name: Check that every commit is from Dependabot
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          commits=$(gh api "repos/$REPO/pulls/$PR_NUMBER/commits?per_page=100")
+          total=$(jq 'length' <<<"$commits")
+          others=$(jq '[.[] | select(.author.login != "dependabot[bot]" or .commit.verification.verified != true)] | length' <<<"$commits")
+          last=$(jq -r 'last.sha' <<<"$commits")
+          echo "commits=$total others=$others last=$last head=$HEAD_SHA"
+          if [ "$total" -lt 1 ] || [ "$total" -ge 100 ] || [ "$others" -ne 0 ] || [ "$last" != "$HEAD_SHA" ]; then
+            echo "::notice::Dependabot 以外の commit が含まれるので、マージしない"
+            exit 1
+          fi
+
       - name: Wait for CI checks to succeed
         run: |
           # 待つチェックの名前（CI のジョブ名）。GitHub Actions が作ったチェックだけを見る
