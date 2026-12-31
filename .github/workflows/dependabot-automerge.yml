@@ -9,6 +9,7 @@ name: Dependabot auto-merge
 # 失敗・取り消し・スキップなど success 以外の結果や、時間切れのときはマージしない。
 #
 # - メジャー更新（グループ PR の中に 1 つでも含まれる場合を含む）は対象外で、手動でマージする。
+# - Dependabot 以外のコミットが 1 つでも積まれている PR も対象外で、手動でマージする。
 # - pull_request_target は使わず、PR のコードも checkout しない（API を呼ぶだけ）。
 # - GITHUB_TOKEN でのマージは push イベントのワークフローを起こさない。main への push で動く処理は、
 #   次に人が push したときにまとめて動く。
@@ -37,10 +38,36 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      only-dependabot: ${{ steps.commits.outputs.only-dependabot }}
       update-type: ${{ steps.metadata.outputs.update-type }}
     steps:
+      # 下の fetch-metadata は先頭のコミットしか見ないので、あとから人が積んだコミットに気づけない。
+      # そこで PR のコミットをすべて調べ、どれも Dependabot が作って GitHub が署名したものかを確かめる。
+      # 人が Dependabot のコミットを作り直しても author は残り、人の鍵の署名でも verified になる。
+      # そのため committer も見て、GitHub 自身（web-flow）がコミットして署名したものに限る。
+      # 一覧の最後がこの実行の head SHA と違うとき（取得が途中までのときや、直後に push されたとき）も、
+      # 確かめきれないので対象外にする。
+      - name: Check that every commit is from Dependabot
+        id: commits
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          only_dependabot=$(gh api --paginate --slurp "repos/$REPO/pulls/$PR_NUMBER/commits?per_page=100" \
+            | jq -r --arg head "$HEAD_SHA" 'add // []
+                | length > 0
+                  and last.sha == $head
+                  and all(.[]; .author.login == "dependabot[bot]"
+                      and .committer.login == "web-flow"
+                      and .commit.verification.verified == true)')
+          if [ "$only_dependabot" != 'true' ]; then
+            echo '::notice::Dependabot 以外のコミットがあるか、コミットを確かめきれなかったので、自動ではマージしない'
+          fi
+          echo "only-dependabot=$only_dependabot" >> "$GITHUB_OUTPUT"
+
       # update-type には、グループ PR ならその中でいちばん大きい semver の変更が入る。
-      # Dependabot 以外のコミットが積まれている PR では失敗し、マージには進まない。
       - name: Fetch Dependabot metadata
         id: metadata
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
@@ -50,8 +77,9 @@ jobs:
   merge-after-ci:
     needs: fetch-metadata
     if: >-
-      needs.fetch-metadata.outputs.update-type == 'version-update:semver-patch' ||
-      needs.fetch-metadata.outputs.update-type == 'version-update:semver-minor'
+      needs.fetch-metadata.outputs.only-dependabot == 'true' &&
+      (needs.fetch-metadata.outputs.update-type == 'version-update:semver-patch' ||
+      needs.fetch-metadata.outputs.update-type == 'version-update:semver-minor')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     # Dependabot が起こしたワークフローの GITHUB_TOKEN は既定で読み取り専用なので、ここで明示的に与える
@@ -65,24 +93,6 @@ jobs:
       PR_URL: ${{ github.event.pull_request.html_url }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
-      # fetch-metadata は、Dependabot 以外の commit が積まれた PR でも失敗しないことがある
-      # （2026-12-30 に repocode #29 で、人の commit が入った PR が自動マージされた）。
-      # そこで PR の commit がすべて Dependabot のもので署名が検証済みであり、最後の commit が
-      # このイベントの head SHA であることを、ここで確かめる。1 つでも外れたらマージしない。
-      - name: Check that every commit is from Dependabot
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          commits=$(gh api "repos/$REPO/pulls/$PR_NUMBER/commits?per_page=100")
-          total=$(jq 'length' <<<"$commits")
-          others=$(jq '[.[] | select(.author.login != "dependabot[bot]" or .commit.verification.verified != true)] | length' <<<"$commits")
-          last=$(jq -r 'last.sha' <<<"$commits")
-          echo "commits=$total others=$others last=$last head=$HEAD_SHA"
-          if [ "$total" -lt 1 ] || [ "$total" -ge 100 ] || [ "$others" -ne 0 ] || [ "$last" != "$HEAD_SHA" ]; then
-            echo "::notice::Dependabot 以外の commit が含まれるので、マージしない"
-            exit 1
-          fi
-
       - name: Wait for CI checks to succeed
         run: |
           # 待つチェックの名前（CI のジョブ名）。GitHub Actions が作ったチェックだけを見る
